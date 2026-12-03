@@ -7,7 +7,7 @@ export ICON=~/steam.png
 export STARTUPWMCLASS=steam
 export UPINFO="gh-releases-zsync|$(echo "$GITHUB_REPOSITORY" | tr '/' '|')|latest|*-$ARCH.AppImage.zsync"
 
-URUNTIME="https://raw.githubusercontent.com/pkgforge-dev/Anylinux-AppImages/refs/heads/main/useful-tools/uruntime2appimage.sh"
+QUICK_SHARUN="https://raw.githubusercontent.com/pkgforge-dev/Anylinux-AppImages/refs/heads/main/useful-tools/quick-sharun.sh"
 
 # An example of steam packaging in a RunImage container
 
@@ -16,6 +16,87 @@ if [ ! -x 'runimage' ]; then
 	curl -o runimage -L "https://github.com/VHSgunzo/runimage/releases/download/continuous/runimage-$(uname -m)"
 	chmod +x runimage
 fi
+
+# Steam calls SDL_DisableScreenSaver() periodically, which keeps the screensaver
+# off even when no game runs: https://github.com/ValveSoftware/steam-for-linux/issues/5607
+# We preload a library that turns the call into a no-op in the steam client only.
+#
+# The library is injected through DEBUGGER, which steam exports to every game it
+# starts. SteamVR 2.19+ runs in its own container where the wrapper does not
+# exist, so the wrapper unsets DEBUGGER before starting steam.
+build_screensaver_fix() {
+	set -e
+	local srcdir
+	srcdir="$(mktemp -d)"
+
+	cat <<- 'EOF' > "$srcdir/fix.c"
+	#define _GNU_SOURCE
+	#include <dlfcn.h>
+	#include <string.h>
+	#include <unistd.h>
+
+	static void (*real_function)(void);
+	static int calling_exe_is_steam = -1;
+
+	static int exe_is_steam(void)
+	{
+		char path[1024];
+		const char *name;
+		ssize_t len;
+
+		if (calling_exe_is_steam != -1)
+			return calling_exe_is_steam;
+
+		len = readlink("/proc/self/exe", path, sizeof(path) - 1);
+		if (len < 0) {
+			calling_exe_is_steam = 0;
+			return 0;
+		}
+		path[len] = '\0';
+
+		name = strrchr(path, '/');
+		name = name ? name + 1 : path;
+		calling_exe_is_steam = strcmp(name, "steam") == 0;
+		return calling_exe_is_steam;
+	}
+
+	void SDL_DisableScreenSaver(void)
+	{
+		if (exe_is_steam())
+			return;
+
+		if (real_function == NULL) {
+			real_function = dlvsym(RTLD_NEXT, "SDL_DisableScreenSaver", "libSDL2-2.0.so.0");
+			if (real_function == NULL)
+				real_function = dlsym(RTLD_NEXT, "SDL_DisableScreenSaver");
+		}
+		if (real_function != NULL)
+			real_function();
+	}
+	EOF
+
+	gcc -m32 -O2 -shared -fPIC -o /usr/lib32/sdl_block_screensaver_inhibit.so "$srcdir/fix.c" -ldl
+	gcc -O2 -shared -fPIC -o /usr/lib/sdl_block_screensaver_inhibit.so "$srcdir/fix.c" -ldl
+	rm -rf "$srcdir"
+
+	cat <<- 'EOF' > /usr/bin/steam_sdl_injection.sh
+	#!/usr/bin/env sh
+	# DEBUGGER must not reach the games steam starts, see build_screensaver_fix
+	unset DEBUGGER
+	export LD_PRELOAD=sdl_block_screensaver_inhibit.so
+	export SDL_VIDEO_ALLOW_SCREENSAVER=1
+	exec "$@"
+	EOF
+
+	cat <<- 'EOF' > /usr/bin/steam-screensaver-fix
+	#!/usr/bin/env sh
+	export DEBUGGER=steam_sdl_injection.sh
+	exec steam "$@"
+	EOF
+
+	chmod +x /usr/bin/steam_sdl_injection.sh /usr/bin/steam-screensaver-fix
+}
+export -f build_screensaver_fix
 
 run_install() {
 	set -e
@@ -26,7 +107,8 @@ run_install() {
 		lib32-libpipewire libpipewire pipewire
 		lib32-libpipewire libpulse lib32-libpulse vkd3d lib32-vkd3d wget
 		vulkan-mesa-layers lib32-vulkan-mesa-layers freetype2 lib32-freetype2 fuse2
-		mangohud lib32-mangohud gamescope gamemode zenity-gtk3 steam-screensaver-fix
+		mangohud lib32-mangohud gamescope gamemode zenity-gtk3
+		gcc
 	)
 
 	echo '== checking for updates'
@@ -34,6 +116,9 @@ run_install() {
 
 	echo '== install packages'
 	pac --needed --noconfirm -S "${INSTALL_PKGS[@]}"
+
+	echo '== build screensaver fix (replaces steam-screensaver-fix)'
+	build_screensaver_fix
 
 	echo '== install glibc with patches for Easy Anti-Cheat (optionally)'
 	yes|pac -S glibc-eac lib32-glibc-eac
@@ -55,7 +140,7 @@ run_install() {
 	echo '== shrink (optionally)'
 	pac -Rsndd --noconfirm wget gocryptfs jq gnupg perl
 	rim-shrink --all
-	pac -Rsndd --noconfirm binutils gettext
+	pac -Rsndd --noconfirm gcc binutils gettext
 
 
 	pac -Qi | awk -F': ' '/Name/ {name=$2}
@@ -89,7 +174,7 @@ run_install() {
 	RIM_BIND="/usr/share/locale:/usr/share/locale,/usr/lib/locale:/usr/lib/locale${RIM_EXTRA_BIND:+,${RIM_EXTRA_BIND}}"
 	RIM_COPY_RESOLVCONF=1
 	RIM_WAIT_RPIDS_EXIT=1
-	RIM_AUTORUN=steam-screensaver-fix-runtime
+	RIM_AUTORUN=steam-screensaver-fix
 	EOF
 
 	echo '== Build new DwarFS runimage with zstd 22 lvl and 24 block size'
@@ -129,16 +214,16 @@ rm -rfv ./AppDir/sharun/bin/chisel \
 	./AppDir/rootfs/usr/share/icons/AdwaitaLegacy \
 	./AppDir/rootfs/usr/lib/udev/hwdb.bin
 
-# MAKE APPIMAGE WITH URUNTIME
+# MAKE APPIMAGE
 echo "Generating AppImage..."
 export VERSION="$(cat ~/version)"
 export OUTNAME=Steam-"$VERSION"-anylinux-"$ARCH".AppImage
-wget --retry-connrefused --tries=30 "$URUNTIME" -O ./uruntime2appimage
-chmod +x ./uruntime2appimage
+wget --retry-connrefused --tries=30 "$QUICK_SHARUN" -O ./quick-sharun
+chmod +x ./quick-sharun
 
 # needs to be added here because it wont work in the config file
 export ADD_PERMA_ENV_VARS='RIM_ALLOW_ROOT=1'
-./uruntime2appimage
+./quick-sharun --make-appimage
 
 # make squashfs appbundle
 UPINFO="gh-releases-zsync|$(echo "$GITHUB_REPOSITORY" | tr '/' '|')|latest|*$ARCH*.AppBundle.zsync"
